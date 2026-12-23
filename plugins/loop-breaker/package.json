@@ -1,0 +1,20 @@
+{
+  "name": "loop-breaker",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --experimental-strip-types --no-warnings test/test.ts"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "description": "Обрыв мёртвых петель агента (doom loops) для OpenCode",
+  "dependencies": {
+    "@opencode/plugin": "^2.0.16"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.2"
+  }
+}

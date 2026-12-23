@@ -1,0 +1,374 @@
+#!/usr/bin/env bash
+# dockge-deploy — детерминированный конвейер деплоя проекта на сервер
+# (Docker + Dockge, стеки в /opt/stacks/).
+#
+# Заменяет «ручную» процедуру из скилла deploy-server: агент запускает скрипт
+# и разбирает машиночитаемый финал (DEPLOY_OK / DEPLOY_FAIL), а не рассуждает.
+#
+# Коды возврата:
+#   0   успех (или --help)
+#   2   ошибка вызова: нет обязательного аргумента
+#   3   ошибка вызова: плохой --host/--server
+#   4   ошибка вызова: плохой --port
+#   10  preflight (локальные проверки)
+#   20  сервер не отвечает по SSH
+#   30  порт занят другим стеком / --port не указан
+#   31  каталог /opt/stacks/<stack> занят чужим проектом
+#   40  ошибка синхронизации (rsync)
+#   50  ошибка сборки/запуска (docker compose up --build)
+#   60  health-check не прошёл за таймаут
+#
+# Финал (последняя строка, машиночитаемая):
+#   DEPLOY_OK host=<HOST> port=<P> url=http://<HOST>:<P> stack=<имя>
+#   DEPLOY_FAIL stage=<N> code=<C> hint=<краткая_подсказка>
+#   DEPLOY_DRYRUN_OK host=... port=... url=... stack=...   (--dry-run)
+
+set -euo pipefail
+
+# Адресация — через окружение/флаги, ничего не зашито:
+#   DOCKGE_SSH_USER      пользователь на сервере (или флаг --user)
+#   DOCKGE_HOST_PREFIX   опциональный префикс для сокращения --server N → <prefix>.N
+#   DOCKGE_SSH_KEY       путь к ключу (по умолчанию ~/.ssh/id_ed25519)
+SSH_USER="${DOCKGE_SSH_USER:-}"
+HOST_PREFIX="${DOCKGE_HOST_PREFIX:-}"
+SSH_KEY="${DOCKGE_SSH_KEY:-$HOME/.ssh/id_ed25519}"
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=accept-new
+          -i "$SSH_KEY" -o IdentitiesOnly=yes)
+STACKS_ROOT="/opt/stacks"
+HEALTH_TIMEOUT=60
+
+# ---------- вывод ----------
+
+say()  { printf '%s\n' "$*"; }
+warn() { printf 'ВНИМАНИЕ: %s\n' "$*" >&2; }
+# die <stage> <code> <hint> <причина> <что делать>
+die() {
+  local stage="$1" code="$2" hint="$3"
+  printf 'ОШИБКА: %s\n' "$4" >&2
+  printf 'Что делать: %s\n' "$5" >&2
+  printf 'DEPLOY_FAIL stage=%s code=%s hint=%s\n' "$stage" "$code" "$hint" >&2
+  exit "$code"
+}
+step() { say ""; say "[$1/6] $2"; }
+stage_ok() { say "[$1/6] $2 ... OK"; }
+
+usage() {
+  cat <<'USAGE'
+dockge-deploy — деплой проекта на сервер (Docker + Dockge, стеки в /opt/stacks/)
+
+Использование:
+  dockge-deploy --project <путь-к-проекту> --host <ip|имя> [--port <порт>]
+                [--stack <имя>] [--dry-run] [--skip-health]
+
+  --project  каталог проекта с Dockerfile и compose.yaml (обязательно)
+  --host     адрес сервера (обязательно); либо --server N + DOCKGE_HOST_PREFIX
+  --server   номер 1–254 → хост <DOCKGE_HOST_PREFIX>.N (нужен env DOCKGE_HOST_PREFIX)
+  --user     SSH-пользователь (или env DOCKGE_SSH_USER)
+  --port     целевой порт; без него скрипт покажет занятые порты и упадёт
+  --stack    имя стека в /opt/stacks/ (по умолчанию — basename каталога)
+  --dry-run  только проверки и план (rsync -n), сервер не изменяется
+  --skip-health   не ждать здоровья контейнеров после запуска
+
+Переменные окружения:
+  DOCKGE_HOST_PREFIX  префикс для --server N (например, "10.0.0")
+  DOCKGE_SSH_USER     пользователь SSH, если не передан --user
+  DOCKGE_SSH_KEY      путь к ключу (по умолчанию ~/.ssh/id_ed25519)
+  --dry-run  только проверки и план (rsync -n), сервер не изменяется
+  --skip-health   не ждать здоровья контейнеров после запуска
+
+Коды возврата: 0 успех; 2/3/4 ошибка вызова; 10 preflight; 20 SSH;
+30 порт; 31 каталог стека занят; 40 rsync; 50 сборка; 60 health.
+
+Финал: DEPLOY_OK host=... port=... url=... stack=...  или
+       DEPLOY_FAIL stage=<N> code=<C> hint=<подсказка>.
+USAGE
+}
+
+# ssh на целевой сервер; аргументы — команда для удалённого шелла
+remote() {
+  ssh "${SSH_OPTS[@]}" "${SSH_USER}@${HOST}" "$@"
+}
+
+usage_die() { # usage_die <code> <hint> <причина> <что делать>
+  local code="$1" hint="$2"
+  printf 'ОШИБКА: %s\n' "$3" >&2
+  printf 'Что делать: %s\n' "$4" >&2
+  printf 'DEPLOY_FAIL stage=0 code=%s hint=%s\n' "$code" "$hint" >&2
+  usage >&2
+  exit "$code"
+}
+
+# ---------- разбор аргументов ----------
+
+PROJECT=""
+SERVER_N=""
+HOST=""
+PORT=""
+STACK=""
+DRY_RUN=0
+SKIP_HEALTH=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --project)     [[ $# -ge 2 ]] || usage_die 2 missing-value "у --project нет значения" "передай путь к каталогу проекта"
+                   PROJECT="$2"; shift 2 ;;
+    --host)        [[ $# -ge 2 ]] || usage_die 2 missing-value "у --host нет значения" "передай ip или имя сервера"
+                   HOST="$2"; shift 2 ;;
+    --user)        [[ $# -ge 2 ]] || usage_die 2 missing-value "у --user нет значения" "передай SSH-пользователя"
+                   SSH_USER="$2"; shift 2 ;;
+    --server)      [[ $# -ge 2 ]] || usage_die 2 missing-value "у --server нет значения" "передай номер сервера вместе с env DOCKGE_HOST_PREFIX"
+                   SERVER_N="$2"; shift 2 ;;
+    --port)        [[ $# -ge 2 ]] || usage_die 2 missing-value "у --port нет значения" "передай целевой порт, например 8795"
+                   PORT="$2"; shift 2 ;;
+    --stack)       [[ $# -ge 2 ]] || usage_die 2 missing-value "у --stack нет значения" "передай имя стека"
+                   STACK="$2"; shift 2 ;;
+    --dry-run)     DRY_RUN=1; shift ;;
+    --skip-health) SKIP_HEALTH=1; shift ;;
+    -h|--help)     usage; exit 0 ;;
+    *)             usage_die 2 bad-arg "неизвестный аргумент: $1" "допустимые флаги: --project --host --user --server --port --stack --dry-run --skip-health" ;;
+  esac
+done
+
+[[ -n "$HOST" || -n "$SERVER_N" ]] || usage_die 2 no-server "не указан обязательный --host (или --server N + env DOCKGE_HOST_PREFIX)" "запусти: dockge-deploy --project <путь> --host <ip>"
+[[ -n "$PROJECT"  ]] || usage_die 2 no-project "не указан обязательный --project" "запусти: dockge-deploy --project <путь> --host <ip>"
+[[ -n "$SSH_USER" ]] || usage_die 2 no-user "не указан SSH-пользователь" "передай --user <имя> или задай env DOCKGE_SSH_USER"
+
+if [[ -z "$HOST" ]]; then
+  if ! [[ "$SERVER_N" =~ ^[0-9]+$ ]] || (( SERVER_N < 1 || SERVER_N > 254 )); then
+    usage_die 3 bad-server "номер сервера должен быть числом 1–254, получено: $SERVER_N" "передай --host <ip> или --server N с env DOCKGE_HOST_PREFIX"
+  fi
+  [[ -n "$HOST_PREFIX" ]] || usage_die 3 no-prefix "--server N требует env DOCKGE_HOST_PREFIX" "либо передай --host <ip> явно, либо задай префикс сети"
+  HOST="${HOST_PREFIX}.${SERVER_N}"
+fi
+
+if [[ -n "$PORT" ]]; then
+  if ! [[ "$PORT" =~ ^[0-9]+$ ]] || (( PORT < 1 || PORT > 65535 )); then
+    usage_die 4 bad-port "порт должен быть числом 1–65535, получено: $PORT" "укажи свободный TCP-порт сервера"
+  fi
+fi
+
+if [[ -z "$STACK" ]]; then
+  STACK="$(basename "$PROJECT")"
+fi
+# имя стека попадает в удалённые пути и команды — только безопасные символы
+if ! [[ "$STACK" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+  usage_die 2 bad-stack "недопустимое имя стека: $STACK" "используй --stack с именем из латиницы, цифр, точек, дефисов и подчёркиваний"
+fi
+
+# проект — абсолютный путь, скрипт не зависит от cwd
+if [[ ! -d "$PROJECT" ]]; then
+  usage_die 10 no-project-dir "каталог проекта не существует: $PROJECT" "проверь путь; каталог должен содержать Dockerfile и compose.yaml"
+fi
+PROJECT="$(cd "$PROJECT" && pwd)"
+COMPOSE_FILE="$PROJECT/compose.yaml"
+[[ -f "$COMPOSE_FILE" ]] || COMPOSE_FILE="$PROJECT/compose.yml"
+
+TMPDIR_RUN="$(mktemp -d /tmp/opencode/dockge-deploy.XXXXXX)"
+trap 'rm -rf "$TMPDIR_RUN"' EXIT
+
+# ==========================================================================
+DRY_TAG=""
+(( DRY_RUN )) && DRY_TAG=" [DRY-RUN]"
+say "dockge-deploy: проект=$PROJECT стек=$STACK сервер=$HOST порт=${PORT:-<не указан>}$DRY_TAG"
+
+# ---------- [1/6] Preflight ----------
+step 1 "Preflight (локальные проверки)"
+
+need_bin() {
+  command -v "$1" >/dev/null 2>&1 || \
+    die 1 10 "missing-tool" "не найдена утилита: $1" "установи $1 (скрипту нужны только ssh, rsync, docker)"
+}
+need_bin ssh
+need_bin rsync
+need_bin docker
+
+[[ -f "$PROJECT/Dockerfile" ]] || \
+  die 1 10 "no-dockerfile" "в $PROJECT нет Dockerfile" "создай Dockerfile по образцу ~/Projects/sd-drill"
+[[ -f "$COMPOSE_FILE" ]] || \
+  die 1 10 "no-compose" "в $PROJECT нет compose.yaml" "создай compose.yaml по образцу ~/Projects/sd-drill"
+grep -qE '^[[:space:]]*ports:' "$COMPOSE_FILE" || \
+  die 1 10 "no-ports-section" "в $COMPOSE_FILE нет секции ports:" "добавь маппинг порта в compose.yaml по образцу ~/Projects/sd-drill"
+[[ -f "$SSH_KEY" ]] || \
+  die 1 10 "no-ssh-key" "нет SSH-ключа $SSH_KEY" "создай ключ (ssh-keygen -t ed25519) и добавь на серверы"
+stage_ok 1 "Preflight"
+say "  проект: $PROJECT"
+say "  compose: $COMPOSE_FILE"
+say "  стек: $STACKS_ROOT/$STACK, хост: $SSH_USER@$HOST"
+
+# ---------- [2/6] Связность ----------
+step 2 "Связность (SSH $HOST)"
+if ! remote true 2>/dev/null; then
+  ssh -o BatchMode=yes -o ConnectTimeout=5 -i "$SSH_KEY" -o IdentitiesOnly=yes \
+    "${SSH_USER}@${HOST}" true 2>&1 | head -3 >&2 || true
+  die 2 20 "ssh-fail" "сервер $HOST не отвечает (SSH без пароля не прошёл)" \
+      "проверь сеть/VPN и ключи; не угадывай состояние сервера; пароли не перебирать"
+fi
+stage_ok 2 "Связность"
+
+# ---------- [3/6] Порты на сервере ----------
+step 3 "Порты на сервере"
+
+# занятые host-порты: "<compose-проект>|<ports-строка>"
+ps_raw="$(remote "docker ps --format '{{.Label \"com.docker.compose.project\"}}|{{.Ports}}'" 2>/dev/null || true)"
+declare -A PORT_OWNER=()
+while IFS='|' read -r cproj cports; do
+  [[ -n "$cports" ]] || continue
+  # из "0.0.0.0:8791->8080/tcp, [::]:8791->8080/tcp" достаём хост-порты
+  while read -r p; do
+    [[ -n "$p" ]] || continue
+    if [[ -n "${PORT_OWNER[$p]:-}" && "${PORT_OWNER[$p]}" != "$cproj" ]]; then
+      PORT_OWNER[$p]="${PORT_OWNER[$p]},$cproj"
+    else
+      PORT_OWNER[$p]="$cproj"
+    fi
+  done < <(printf '%s\n' "$cports" | grep -oE ':[0-9]+->' | sed 's/^://; s/->$//' | sort -u)
+done <<< "$ps_raw"
+
+OCCUPIED="$(for p in "${!PORT_OWNER[@]}"; do echo "$p"; done | sort -n | tr '\n' ' ' | sed 's/ $//')"
+say "  занятые порты на $HOST: ${OCCUPIED:-нет}"
+
+if [[ -z "$PORT" ]]; then
+  # НЕ угадываем: показываем занятые и первые свободные из диапазона 8000–9999
+  FREE_SUGGEST=""
+  for p in $(seq 8000 9999); do
+    [[ -n "${PORT_OWNER[$p]:-}" ]] && continue
+    FREE_SUGGEST="$FREE_SUGGEST $p"
+    (( $(printf '%s\n' $FREE_SUGGEST | wc -w) >= 5 )) && break
+  done
+  die 3 30 "no-port" "не указан --port (скрипт не угадывает порты)" \
+      "укажи --port <свободный>; заняты: ${OCCUPIED:-нет}; свободные, например:$FREE_SUGGEST"
+fi
+
+if [[ -n "${PORT_OWNER[$PORT]:-}" && "${PORT_OWNER[$PORT]}" != "$STACK" ]]; then
+  die 3 30 "port-busy" "порт $PORT на $HOST занят стеком: ${PORT_OWNER[$PORT]}" \
+      "занятые порты: ${OCCUPIED:-нет}; выбери свободный и укажи --port"
+fi
+
+# каталог стека: если существует и это не наш проект — стоп (код 31)
+if remote "test -d $STACKS_ROOT/$STACK"; then
+  if ! remote "test -f $STACKS_ROOT/$STACK/compose.yaml || test -f $STACKS_ROOT/$STACK/compose.yml"; then
+    die 3 31 "stack-dir-busy" \
+        "каталог $STACKS_ROOT/$STACK на $HOST существует, но это не наш проект (нет compose)" \
+        "каталог занят чем-то другим; уточни имя стека у пользователя (--stack <другое имя>)"
+  fi
+  say "  каталог $STACKS_ROOT/$STACK уже существует — будет обновлён (rsync --delete внутри каталога стека)"
+else
+  say "  каталог $STACKS_ROOT/$STACK будет создан"
+fi
+stage_ok 3 "Порты"
+
+# ---------- [4/6] Синхронизация ----------
+RSYNC_EXCLUDES=(--exclude='.git/' --exclude='node_modules/' --exclude='.venv/'
+                --exclude='__pycache__/' --exclude='dist/' --exclude='build/'
+                --exclude='*.log' --exclude='.env')
+REMOTE_STACK_DIR="$STACKS_ROOT/$STACK/"
+RSYNC_CMD=(rsync -az --delete --itemize-changes --timeout=120 "${RSYNC_EXCLUDES[@]}"
+           "$PROJECT/" "${SSH_USER}@${HOST}:${REMOTE_STACK_DIR}")
+
+step 4 "Синхронизация (rsync -> $REMOTE_STACK_DIR)"
+if (( DRY_RUN )); then
+  say "  план: ${RSYNC_CMD[*]}"
+  if remote "test -d $STACKS_ROOT/$STACK"; then
+    say "  изменения (dry-run rsync, -n --itemize-changes):"
+    rsync -azn --delete --itemize-changes "${RSYNC_EXCLUDES[@]}" \
+      "$PROJECT/" "${SSH_USER}@${HOST}:${REMOTE_STACK_DIR}" | sed 's/^/    /' || true
+  else
+    say "  (каталога ещё нет: будет создан mkdir-ом от пользователя SSH, при отказе в правах — бутстрап через docker run+chown 1000:1000, затем заполнен целиком)"
+  fi
+else
+  if ! remote "mkdir -p $STACKS_ROOT/$STACK" 2>/dev/null; then
+    # /opt/stacks принадлежит root: SSH-пользователь не может создавать новые стеки.
+    # Одноразовый бутстрап через docker (пользователь в docker-группе), образ — уже имеющийся на сервере.
+    warn "mkdir от $SSH_USER не сработал — бутстрап каталога $STACKS_ROOT/$STACK через docker run"
+    BOOT_IMG="$(remote "docker images --format '{{.Repository}}:{{.Tag}}' | grep -m1 -E '^(busybox|alpine|louislam/dockge):' || true")"
+    [[ -n "$BOOT_IMG" ]] || die 4 40 "no-bootstrap-image" \
+        "нет локального образа busybox/alpine/dockge для бутстрапа" \
+        "скачай busybox на сервер (docker pull busybox) или создай каталог стека вручную"
+    if ! remote "docker run --rm -v $STACKS_ROOT:/s --entrypoint sh $BOOT_IMG -c 'mkdir -p /s/$STACK && chown 1000:1000 /s/$STACK'"; then
+      die 4 40 "bootstrap-fail" "бутстрап каталога стека через docker не сработал" \
+          "проверь, что пользователь $SSH_USER в группе docker на $HOST (id | grep docker)"
+    fi
+    say "  каталог создан и отдан ${SSH_USER}:1000 (бутстрап через docker, образ $BOOT_IMG)"
+  fi
+  if ! "${RSYNC_CMD[@]}" >"$TMPDIR_RUN/rsync.log" 2>&1; then
+    tail -20 "$TMPDIR_RUN/rsync.log" >&2
+    die 4 40 "rsync-fail" "rsync не сработал (лог выше)" \
+        "проверь сеть и права на $STACKS_ROOT/$STACK; локальный .env не копируется — серверный останется на месте"
+  fi
+  CHANGED="$(grep -cE '^[<>ch.]' "$TMPDIR_RUN/rsync.log" || true)"
+  say "  rsync прошёл: изменений $CHANGED, исключения: .git node_modules .venv __pycache__ dist build *.log .env"
+  # серверный .env живёт рядом с compose на сервере и rsync-ом не затрагивается
+  if ! remote "test -f $STACKS_ROOT/$STACK/.env"; then
+    warn "на сервере нет файла $STACKS_ROOT/$STACK/.env — если compose использует переменные (\${VAR} или env_file), контейнер может не подняться"
+    warn "положи серверные переменные в $STACKS_ROOT/$STACK/.env вручную (в репозитории они в deploy/dockge-<N>.env)"
+  fi
+fi
+stage_ok 4 "Синхронизация"
+
+if (( DRY_RUN )); then
+  step 5 "Сборка и запуск (план)"
+  say "  план: ssh ${SSH_USER}@${HOST} 'cd $STACKS_ROOT/$STACK && docker compose up -d --build'"
+  if (( SKIP_HEALTH )); then
+    say "  health-check: пропущен (--skip-health)"
+  else
+    say "  план: health-check до ${HEALTH_TIMEOUT}s по docker compose ps --format json"
+  fi
+  say ""
+  say "Ничего на сервере не изменено (dry-run: только проверки и rsync -n)."
+  say "DEPLOY_DRYRUN_OK host=$HOST port=${PORT:-<не указан>} url=http://$HOST:${PORT:-<не указан>} stack=$STACK"
+  exit 0
+fi
+
+# ---------- [5/6] Сборка и запуск ----------
+step 5 "Сборка и запуск (docker compose up -d --build)"
+BUILD_LOG="$TMPDIR_RUN/build.log"
+if ! remote "cd $STACKS_ROOT/$STACK && docker compose up -d --build 2>&1" >"$BUILD_LOG"; then
+  say "  --- хвост лога сборки (последние 30 строк) ---"
+  tail -30 "$BUILD_LOG" | sed 's/^/  | /' >&2
+  say "  --- конец лога сборки ---" >&2
+  # rollback-информация: compose строит образ ДО пересоздания контейнеров,
+  # поэтому при ошибке сборки старые контейнеры могли остаться работать
+  RUNNING="$(remote "cd $STACKS_ROOT/$STACK && docker compose ps --status running -q 2>/dev/null | wc -l" || echo 0)"
+  if (( RUNNING > 0 )); then
+    warn "сборка не удалась, ПРЕДЫДУЩАЯ ВЕРСИЯ ВСЁ ЕЩЁ РАБОТАЕТ на http://$HOST:$PORT"
+  else
+    warn "сборка не удалась, рабочей версии на сервере нет (порт $PORT свободен/ничего не слушает)"
+  fi
+  die 5 50 "build-fail" "docker compose up --build упал (лог выше)" \
+      "разбери хвост лога сборки; предыдущая версия: $(( RUNNING > 0 ? 1 : 0 )) (1 = всё ещё работает на http://$HOST:$PORT)"
+fi
+say "  $(tail -1 "$BUILD_LOG" | sed 's/^/  /')"
+stage_ok 5 "Сборка и запуск"
+
+# ---------- [6/6] Health-check ----------
+if (( SKIP_HEALTH )); then
+  step 6 "Health-check (--skip-health, пропущен)"
+  say "  сервисы запущены, health-check не выполнялся по флагу"
+  stage_ok 6 "Health-check"
+else
+  step 6 "Health-check (до ${HEALTH_TIMEOUT}s)"
+  HEALTH_EXPR='length > 0 and all(.[]; .State == "running" and ((.Health // "healthy") == "healthy"))'
+  DEADLINE=$(( SECONDS + HEALTH_TIMEOUT ))
+  HEALTHY=0
+  while (( SECONDS < DEADLINE )); do
+    if remote "cd $STACKS_ROOT/$STACK && docker compose ps --format json" 2>/dev/null \
+         | jq -es "$HEALTH_EXPR" >/dev/null 2>&1; then
+      HEALTHY=1
+      break
+    fi
+    sleep 3
+  done
+  if (( ! HEALTHY )); then
+    say "  --- docker compose logs --tail 50 ---" >&2
+    remote "cd $STACKS_ROOT/$STACK && docker compose logs --tail 50 2>&1" 2>&1 | sed 's/^/  | /' >&2
+    say "  --- конец логов ---" >&2
+    die 6 60 "health-timeout" "контейнер не поднялся за ${HEALTH_TIMEOUT}с, логи выше" \
+        "разбери логи: падение приложения, отсутствие серверного .env или ошибка в compose.yaml"
+  fi
+  stage_ok 6 "Health-check"
+fi
+
+# ---------- финал ----------
+say ""
+say "Готово: стек $STACK работает на $HOST, порт $PORT."
+say "DEPLOY_OK host=$HOST port=$PORT url=http://$HOST:$PORT stack=$STACK"
