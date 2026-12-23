@@ -1,3 +1,4 @@
 node_modules/
-package-lock.json
+/plugins/*/package-lock.json
 *.tsbuildinfo
+.task/

@@ -40,7 +40,7 @@ async function call(
   await after({
     ...base,
     status,
-    result: opts.exit != null ? { output: "boom: AssertionError 3ms", metadata: { exit: opts.exit } } : {},
+    result: { output: "boom: AssertionError 3ms", metadata: { exit: opts.exit ?? 0 } },
     error: opts.error != null ? new Error(opts.error) : undefined,
   })
 }
@@ -157,16 +157,12 @@ const freshSid = () => `ses_group_${++groups}`
   await expectBlocked("bash", cmd, { sid })
 }
 
-// --- 10. burst: 9 мутаций без успешной команды → 10-я заблокирована -------------
+// --- 10. burst: разные правки остаются разрешены -------------------------------
 {
   const sid = freshSid()
-  for (let i = 0; i < 9; i++) {
+  for (let i = 0; i < 10; i++) {
     await call("write", { filePath: "/w.txt", content: `content ${i}` }, { sid })
   }
-  await expectBlocked("write", { filePath: "/w.txt", content: "content 9" }, { sid, fragment: "мутаций" })
-  // Успешная команда сбрасывает шторм.
-  await call("bash", { command: "echo ok" }, { sid })
-  await call("write", { filePath: "/w.txt", content: "content 9" }, { sid })
 }
 
 // --- 11. чтения и прочие инструменты не трекаются и не блокируются ---------------
@@ -178,6 +174,17 @@ const freshSid = () => `ses_group_${++groups}`
   }
   // И finish_check не блокируется.
   await call("finish_check", { summary: "готово" }, { sid })
+}
+
+// --- 12. одинаковые команды в разных пакетах — не повторы ----------------------
+{
+  const sid = freshSid()
+  for (const workdir of ["/repo/a", "/repo/b", "/repo/c"]) {
+    await call("shell", { command: "npm test", workdir }, { sid, exit: 1 })
+  }
+  const input = { command: "npm test", workdir: "/repo/c" }
+  await call("shell", input, { sid, exit: 1 })
+  await expectBlocked("shell", input, { sid })
 }
 
 console.log("OK: все проверки детекторов прошли")

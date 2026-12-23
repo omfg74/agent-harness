@@ -18,7 +18,7 @@
 //    - ping-pong: чередование двух взаимоисключающих правок A→B→A→B одного файла;
 //    - shell loop: та же нормализованная команда падала N раз подряд с той же
 //      сигнатурой ошибки, без intervening-мутаций (правка→проверка — не петля);
-//    - burst: шторм мутаций за 2 минуты без единой успешной команды между ними.
+//    - burst: диагностическое предупреждение о серии мутаций, без блокировки.
 // 4. Блокируются только продолжения петли: любой другой вызов (другая команда,
 //    другой файл, чтение, вопрос пользователю) проходит свободно.
 //
@@ -30,11 +30,12 @@
 // - Аварийный обход: env LOOP_BREAKER_OFF=1 → плагин полностью пассивен.
 // - Вся логика хуков в try/catch: внутренний сбой — fail-open (проверка пропускается)
 //   с логом в stderr. Плагин никогда не должен ломать сессию случайно.
-// - В лог (stderr) пишутся только сами блокировки, близкие к порогу срабатывания — нет.
+// - Блокировки и предупреждение burst пишутся в stderr.
 
 import { createHash } from "node:crypto"
-import { Tool } from "./schema.ts"
+import { Tool } from "@opencode/schema/tool"
 import type { Context as PluginContext, Plugin as PluginDef } from "@opencode/plugin/promise/plugin"
+import { isMutationTool, isShellTool, shellExit, shellInput } from "../../lib/tool-events.ts"
 
 // --- Пороги (все настраиваемые величины — здесь) -----------------------------
 
@@ -46,7 +47,7 @@ const EDIT_LOOP_THRESHOLD = 2
 const SHELL_LOOP_THRESHOLD = 2
 /** Минимальная длина чередования правок A→B→A→B для ping-pong. */
 const PING_PONG_LENGTH = 4
-/** Шторм: столько мутаций за окно времени без успешной команды — следующий мутатор блокируется. */
+/** Серия мутаций без успешной команды — повод для одного предупреждения. */
 const BURST_THRESHOLD = 8
 /** Окно шторма. */
 const BURST_WINDOW_MS = 2 * 60 * 1000
@@ -73,9 +74,6 @@ function errorSignature(text: string): string {
 }
 
 const truncate = (text: string, max = 80) => (text.length > max ? `${text.slice(0, max)}…` : text)
-
-const isMutationTool = (tool: string) => /edit|write|patch/i.test(tool)
-const isShellTool = (tool: string) => /shell|bash/i.test(tool)
 
 function inputPath(input: unknown): string {
   if (input && typeof input === "object") {
@@ -133,7 +131,7 @@ interface ShellRec {
   cmdHash: string
   desc: string
   ts: number
-  status: "completed" | "error"
+  status: "completed" | "error" | "unknown"
   /** hash(нормализованной ошибки), "" для успешных. */
   errSig: string
 }
@@ -187,37 +185,11 @@ function mutationRec(tool: string, input: unknown): MutationRec | null {
 }
 
 /** Разбор вызова shell в запись (без статуса/ошибки — они появятся в execute.after). */
-function shellRec(input: unknown): { cmdHash: string; desc: string } | null {
-  let command = ""
-  if (typeof input === "string") command = input
-  else if (input && typeof input === "object") {
-    const raw = (input as Record<string, unknown>).command
-    if (typeof raw === "string") command = raw
-    else if (Array.isArray(raw)) command = raw.map(String).join(" ")
-  }
+function shellRec(input: unknown, directory: string): { cmdHash: string; desc: string } | null {
+  const { command, workdir } = shellInput(input, directory)
   if (!command) return null
   const normalized = normalizeCommand(command)
-  return { cmdHash: sha(normalized), desc: truncate(normalized, 60) }
-}
-
-/** Определяет, было ли выполнение shell провалом, и возвращает сигнатуру ошибки. */
-function shellFailure(status: "completed" | "error", result: unknown, error: unknown): string | null {
-  if (status === "error") {
-    const message = error instanceof Error ? error.message : String(error ?? "")
-    return errorSignature(message)
-  }
-  // completed, но с ненулевым кодом выхода в метаданных — тоже провал.
-  if (result && typeof result === "object") {
-    const meta = (result as Record<string, unknown>).metadata
-    if (meta && typeof meta === "object") {
-      const source = meta as Record<string, unknown>
-      const exit = source.exit ?? source.exitCode ?? source.code
-      if (typeof exit === "number" && exit !== 0) {
-        return errorSignature(resultText(result))
-      }
-    }
-  }
-  return null
+  return { cmdHash: sha(JSON.stringify([workdir, normalized])), desc: truncate(normalized, 60) }
 }
 
 // --- Детекторы ----------------------------------------------------------------
@@ -309,7 +281,7 @@ function detectShellLoop(state: SessionState, pending: { cmdHash: string; desc: 
     const rec = records[i]
     if (rec.kind === "mutation") break // между запусками была мутация — цикл правка→проверка, не петля
     if (rec.cmdHash !== pending.cmdHash) break // другая команда — сброс
-    if (rec.status === "completed") break // успех — сброс (флаки-ретрай разрешён)
+    if (rec.status !== "error") break // только подтверждённые последовательные падения
     if (!sig) sig = rec.errSig
     else if (sig !== rec.errSig) return null // ошибка меняется — не чистый повтор
     fails++
@@ -321,7 +293,7 @@ function detectShellLoop(state: SessionState, pending: { cmdHash: string; desc: 
 }
 
 /** Детектор 4: шторм мутаций за BURST_WINDOW_MS без единой успешной команды между ними. */
-function detectBurst(state: SessionState): Hit | null {
+function burstCount(state: SessionState): number {
   const cutoff = Date.now() - BURST_WINDOW_MS
   let count = 0
   const records = state.records
@@ -331,10 +303,7 @@ function detectBurst(state: SessionState): Hit | null {
     if (rec.kind === "shell" && rec.status === "completed") break // была успешная команда
     if (rec.kind === "mutation") count++
   }
-  if (count > BURST_THRESHOLD) {
-    return { count, subject: `${count} мутаций подряд за ${BURST_WINDOW_MS / 1000} с без успешной команды`, statuses: "успешного verify между ними не было" }
-  }
-  return null
+  return count
 }
 
 // --- Блокировка ----------------------------------------------------------------
@@ -344,11 +313,7 @@ function blockError(detector: string, hit: Hit): Tool.Error {
     message:
       `ОБРЫВ ПЕТЛИ (doom loop): это действие уже выполнялось ${hit.count} раз с тем же результатом ` +
       `(${hit.subject}; статусы последних попыток: ${hit.statuses}; детектор ${detector}).\n` +
-      `Запрещено повторять то же действие. Смени план: ` +
-      `1) сформулируй новую гипотезу, почему предыдущий подход не сработал; ` +
-      `2) опиши её в одну строку; ` +
-      `3) предложи другой подход (другой файл, другой инструмент, другая точка входа) ` +
-      `или обратись к пользователю, если идей нет.`,
+      `Не повторяй действие без изменений: проверь новую гипотезу или сообщи о блокере.`,
   })
 }
 
@@ -358,12 +323,14 @@ export default {
   id: "loop-breaker",
   async setup(ctx: PluginContext) {
     // Полный аварийный обход: env LOOP_BREAKER_OFF=1 → хуки не регистрируются вовсе.
-    if (process.env.LOOP_BREAKER_OFF) return
+    if (process.env.LOOP_BREAKER_OFF === "1") return
+    const directory = ctx.location.directory
 
     // Обрыв петли: выполняется ДО вызова инструмента, бросок Tool.Error блокирует вызов.
     await ctx.tool.hook("execute.before", (input) => {
       try {
-        const state = stateOf(input.sessionID)
+        const state = states.get(input.sessionID)
+        if (!state) return
         if (isMutationTool(input.tool)) {
           const pending = mutationRec(input.tool, input.input)
           if (!pending) return
@@ -373,10 +340,6 @@ export default {
             detector = "ping-pong"
             hit = detectPingPong(state, pending)
           }
-          if (!hit) {
-            detector = "burst"
-            hit = detectBurst(state)
-          }
           if (hit) {
             console.error(
               `[loop-breaker] session ${input.sessionID}: заблокирован ${input.tool} ${truncate(pending.file || "(без файла)", 60)}, детектор ${detector}, повтор №${hit.count + 1}`,
@@ -384,7 +347,7 @@ export default {
             throw blockError(detector, hit)
           }
         } else if (isShellTool(input.tool)) {
-          const pending = shellRec(input.input)
+          const pending = shellRec(input.input, directory)
           if (!pending) return
           const hit = detectShellLoop(state, pending)
           if (hit) {
@@ -403,28 +366,31 @@ export default {
     // Пассивный трекинг результатов: пополняет окно статусами и сигнатурами ошибок.
     await ctx.tool.hook("execute.after", (input) => {
       try {
-        const state = stateOf(input.sessionID)
         if (isMutationTool(input.tool)) {
+          const state = stateOf(input.sessionID)
           const rec = mutationRec(input.tool, input.input)
           if (!rec) return
           rec.ts = Date.now()
           rec.status = input.status === "error" ? "error" : "completed"
           push(state, rec)
+          if (burstCount(state) === BURST_THRESHOLD) {
+            console.warn(`[loop-breaker] session ${input.sessionID}: ${BURST_THRESHOLD} правок за ${BURST_WINDOW_MS / 1000} с без успешной команды`)
+          }
         } else if (isShellTool(input.tool)) {
-          const rec = shellRec(input.input)
+          const rec = shellRec(input.input, directory)
           if (!rec) return
-          const failSig =
-            input.status === "error"
-              ? shellFailure("error", null, input.error)
-              : shellFailure("completed", input.result, null)
-          push(state, {
+          const exit = input.status === "completed" ? shellExit(input.result) : undefined
+          const status = input.status === "error" || (exit !== undefined && exit !== 0)
+            ? "error" : exit === 0 ? "completed" : "unknown"
+          const detail = input.status === "error" ? input.error.message : resultText(input.result)
+          push(stateOf(input.sessionID), {
             kind: "shell",
             tool: input.tool,
             cmdHash: rec.cmdHash,
             desc: rec.desc,
             ts: Date.now(),
-            status: failSig ? "error" : "completed",
-            errSig: failSig ?? "",
+            status,
+            errSig: status === "error" ? errorSignature(`${exit ?? "error"}: ${detail}`) : "",
           })
         }
       } catch (error) {

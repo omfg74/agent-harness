@@ -1,15 +1,15 @@
 {
   "name": "verify-gate",
   "version": "1.0.0",
-  "main": "index.js",
-  "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
-  },
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./index.ts" },
   "keywords": [],
   "author": "",
   "license": "ISC",
   "description": "Принудительный гейт проверки перед завершением задачи для OpenCode",
   "dependencies": {
-    "@opencode/plugin": "^2.0.16"
+    "@opencode/plugin": "2.6.7",
+    "@opencode/schema": "2.6.7"
   }
 }
