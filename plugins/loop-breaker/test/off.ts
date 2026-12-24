@@ -1,9 +1,10 @@
 // Проверка аварийного обхода: LOOP_BREAKER_OFF=1 → плагин полностью пассивен.
-// Запускается отдельным процессом (env задаётся при старте).
+// Node test runner запускает этот файл в отдельном процессе.
 
 import assert from "node:assert"
 import plugin from "../index.ts"
 
+process.env.LOOP_BREAKER_OFF = "1"
 const hooks: Record<string, (input: any) => unknown> = {}
 await (plugin as any).setup({
   location: { directory: "/tmp/loop-breaker-test" },

@@ -1,179 +1,43 @@
-# agent-harness — каркас для ИИ-агента в OpenCode
+# agent-harness
 
-Готовая к копированию настройка [OpenCode](https://opencode.ai): плагины-перехватчики,
-скиллы и скрипт деплоя, которые превращают «агента в чате» в устойчивый каркас
-(**Agent Harness**) — по мотивам доклада Anthropic
-[«Перестаньте строить агентов — стройте навыки»](https://www.youtube.com/watch?v=KqvOb7xDeOc)
-и эксперимента LangChain на Terminal-Bench 2.0 (одна и та же модель: 52,8% vs 66,5%
-только за счёт каркаса вокруг неё).
-
-Идея простая: **не стройте агентов под каждую задачу — соберите один сильный каркас
-и полку переносимых навыков.**
-
-## Пять узлов каркаса → что здесь это закрывает
-
-| Узел (из доклада) | Реализация в этом репозитории |
-|---|---|
-| 1. Цикл агент→инструмент | Сам OpenCode |
-| 2. Ориентация в среде до первого шага | Скилл-паттерн «сначала контекст» (см. ниже) + граф кода, если нужен |
-| 3. Перехватчики на лету | Плагин [`loop-breaker`](plugins/loop-breaker/) — обрывает мёртвые петли |
-| 4. Принудительная самопроверка | Плагин [`verify-gate`](plugins/verify-gate/) — не даёт заявить «готово» без реальной проверки |
-| 5. Границы и права | `permissions` в `opencode.json` (пример в README ниже) |
-| Память вне чата («смена смен») | Скилл [`long-task`](skills/long-task/) — `REQUIREMENTS.md` + `PROGRESS.md` |
-| Навыки вместо агентов | Полка [`skills/`](skills/) + конвейер [`bin/dockge-deploy`](bin/dockge-deploy) |
-
-## Состав
-
-```
-agent-harness/
-├── skills/                    # полка навыков (папки с SKILL.md)
-│   ├── long-task/             #   режим «смены смен» для многочасовых задач
-│   ├── deploy-server/         #   деплой на сервер через Docker/Dockge
-│   ├── verification-before-completion/  # как проверять результат
-│   ├── systematic-debugging/  #   методика отладки вместо хаотичных правок
-│   ├── receiving-code-review/ #   работа с фидбеком ревью
-│   └── superpowers-complex-workflow/    # тяжёлые multi-repo задачи
-├── plugins/
-│   ├── verify-gate/           # инструмент finish_check: гейт перед «готово»
-│   │   └── INSTALL.md         #   инструкция установки для LLM-агента
-│   └── loop-breaker/          # детектор и обрыв мёртвых петель
-│       ├── schema.ts          #   параметры детекторов
-│       └── INSTALL-LLM.md     #   инструкция установки для LLM-агента
-├── bin/
-│   └── dockge-deploy          # детерминированный конвейер деплоя (bash)
-└── prompts/                   # спецификации, по которым это написано
-    ├── verify-gate.md
-    ├── loop-breaker.md
-    └── dockge-deploy.md
-```
-
-## Как это было сделано
-
-Каждый компонент реализован отдельной сессией OpenCode по своей спецификации из
-[`prompts/`](prompts/) — спецификация отдавалась агенту как есть, код писался агентом:
-
-| Компонент | Сессия-реализация (OpenCode) | Спецификация |
-|---|---|---|
-| `verify-gate` | «Verify-gate плагин для OpenCode» — `ses_d5ba41f43ffdps0EupPNYQPSPC` | [prompts/verify-gate.md](prompts/verify-gate.md) |
-| `loop-breaker` | «loop-breaker plugin для OpenCode» — `ses_d5ba2bed6ffdNOwHpcMfRfGNxA` | [prompts/loop-breaker.md](prompts/loop-breaker.md) |
-| `dockge-deploy` | «скрипт dockge-deploy для деплоя на сервер» — `ses_d5b9f9dc2ffd5MwyOA4r56hFuT` | [prompts/dockge-deploy.md](prompts/dockge-deploy.md) |
-
-Идентификаторы сессий локальны (`~/.local/share/opencode/`), но подход воспроизводим:
-детальная спецификация с API-контрактом, эвристиками и обязательным планом проверки —
-в промпт, готовый код — из соседнего чата. У обоих плагинов есть `INSTALL*.md` —
-самоописания, рассчитанные на установку LLM-агентом.
+Два плагина для OpenCode, короткие навыки и конвейер деплоя в Dockge. Навыки не дублируют `AGENTS.md`: автоматически видны только отладка, проверка и обработка замечаний ревью. Остальные загружаются явно: `@long-task`, `@review-diff`, `@superpowers-complex-workflow`, `@deploy-server`, `@obsidian-agent-release`.
 
 ## Установка
 
-Нужен установленный [OpenCode](https://opencode.ai).
+В клоне репозитория запусти `npm ci` (Node.js ≥22.19). Для OpenCode **2.6.7** добавь абсолютные пути в существующий `~/.config/opencode/opencode.jsonc`, сохранив другие записи:
 
-### 1. Скиллы
+```jsonc
+{
+  "plugins": [
+    "/path/to/agent-harness/plugins/verify-gate",
+    "/path/to/agent-harness/plugins/loop-breaker"
+  ],
+  "skills": ["/path/to/agent-harness/skills"]
+}
+```
+
+Это использует один checkout и lockfile. Копировать плагины или навыки в глобальные папки не нужно; стандартная папка навыков OpenCode v2 — `~/.config/opencode/skills/`. Проверка загрузки: `opencode2 plugin list` или `opencode plugin list`, если CLI установлен под этим именем.
+
+`verify-gate` проверяет `finish_check`, а не финальный текст. После правок засчитывается отдельная команда проверки с подтверждённым кодом `0`. Укажи каталог в параметре shell, не через составную команду. Результат `skipped` не означает, что проверка прошла. Для своих команд можно задать `VERIFY_GATE_EXTRA_PATTERNS` (шаблоны начала команды через `|`).
+
+`loop-breaker` останавливает повтор тех же правок, циклы A→B→A→B и повтор падений команды в том же рабочем каталоге. Серия разных правок даёт предупреждение в stderr. Аварийное отключение при старте: `VERIFY_GATE_OFF=1` или `LOOP_BREAKER_OFF=1`. Состояние хранится в процессе, плагины не заменяют права OpenCode.
+
+## Dockge
 
 ```bash
-cp -r skills/* ~/.config/opencode/skill/
+mkdir -p ~/.local/bin
+install -m 755 bin/dockge-deploy ~/.local/bin/
+dockge-deploy --project ./my-app --host HOST --user USER --port 8080 --dry-run
 ```
 
-Каждый скилл — папка с `SKILL.md`: frontmatter (name, description с триггерами) + инструкция.
-OpenCode показывает модели только description, полная инструкция загружается по надобности
-(progressive disclosure) — поэтому длинные процедуры живут здесь, а не в AGENTS.md.
+На клиенте нужны `ssh`, `rsync`, `jq`, `sha256sum` и для HTTP-проверки `curl`; на сервере — `rsync` и Docker Compose. Compose должен публиковать `--port`; флаг не меняет маппинг. Укажи `--health-path /ready`, если у приложения отдельный endpoint. Без `--skip-health` успех требует состояния контейнеров и HTTP 2xx с машины запуска.
 
-### 2. Плагины
+Синхронизация управляет файлами стека через `rsync --delete`. Храни серверный `.env` на сервере и данные приложения вне синхронизируемого дерева. Не добавляй в проект ключи или другие секреты. Скрипт проверяет метку владельца перед записью. Если обновляешь **свой** старый стек без метки, сначала просмотри `--dry-run --adopt-existing`, затем явно добавь `--adopt-existing` к первому запуску. Для деплоя одного проекта из разных каталогов или машин укажи одинаковый `--project-id` с первого запуска; по умолчанию идентификатор зависит от абсолютного пути.
 
-```bash
-cp -r plugins/verify-gate plugins/loop-breaker ~/.config/opencode/plugins/
-```
+Убери `--dry-run` для реального деплоя. Итог — `DEPLOY_DRYRUN_OK`, `DEPLOY_OK ... health=verified|skipped` или `DEPLOY_FAIL ...`. Сборка идёт отдельно от запуска; автоматического отката файлов или контейнеров нет.
 
-OpenCode подхватывает папки из `plugins/` автоматически. Зависимости (`@opencode/plugin`)
-ставятся в папку плагина:
+## Проверка
 
-```bash
-cd ~/.config/opencode/plugins/verify-gate && npm install
-cd ~/.config/opencode/plugins/loop-breaker && npm install
-```
+`npm ci` → `make verify` (typecheck, тесты хуков и деплоя с заглушками). Загрузка в реальном OpenCode без модели: `npm exec --yes --package=@opencode/cli@2.6.7 -- bash test/opencode-smoke.sh`.
 
-Плагин `verify-gate` регистрирует инструмент `finish_check` и добавляет в контекст
-правило «завершение задачи всегда через проверку». Плагин `loop-breaker` следит за
-вызовами edit/write/shell и блокирует повторы: та же правка дважды, та же падающая
-команда, ping-pong правок одного файла — модель получает запрет повторить действие
-и требование сменить гипотезу.
-
-Аварийные выключатели: `VERIFY_GATE_OFF=1` и `LOOP_BREAKER_OFF=1`.
-
-### 3. Скрипт деплоя
-
-```bash
-cp bin/dockge-deploy ~/.local/bin/ && chmod +x ~/.local/bin/dockge-deploy
-```
-
-Конвейер вместо рассуждений: preflight → SSH → проверка портов → rsync стека →
-`docker compose up -d --build` → health-check. Каждая стадия падает с кодом и подсказкой,
-машиночитаемый финал (`DEPLOY_OK ...` / `DEPLOY_FAIL stage=5 code=50 hint=...`) — агент
-при сбое читает одну строку, а не блуждает по логам. При падении сборки старая версия
-стека продолжает работать (rollback бесплатно: build идёт до пересоздания контейнеров).
-
-```bash
-dockge-deploy --project ~/Projects/my-app --host <адрес-сервера> --port 8123 [--dry-run]
-```
-
-Адресация не зашита: `--host` передаётся явно, либо задаётся `DOCKGE_HOST_PREFIX`
-(тогда работает сокращение `--server N` → `<prefix>.N`), пользователь SSH —
-`--user` или `DOCKGE_SSH_USER`, ключ — `DOCKGE_SSH_KEY` (по умолчанию
-`~/.ssh/id_ed25519`).
-
-### 4. Минимальный AGENTS.md
-
-Длинные процедуры — в скиллы, в AGENTS.md только правила и указатели (иначе контекст
-гниёт — точность падает задолго до лимита окна):
-
-```markdown
-# Жёсткие запреты
-
-- Деньги: никаких покупок/подписок/списаний. Исключение — уже оплаченная и
-  настроенная инфраструктура (модели сессии, настроенные API).
-- Интернет: без явного разрешения пользователя ничего не отправлять наружу.
-
-# Завершение задачи
-
-- Готово = только после успешной проверки (тесты/сборка/запуск) и вызова finish_check.
-```
-
-### 5. Права (узел 5)
-
-Пример `permissions` в `opencode.json` — модель предлагает, каркас решает:
-
-```json
-"permissions": [
-  { "action": "shell", "resource": "*git push*", "effect": "ask" },
-  { "action": "shell", "resource": "*dockge-deploy*", "effect": "ask" }
-]
-```
-
-## Как это себя ведёт
-
-- **Мёртвая петля**: агент третий раз вносит ту же правку → loop-breaker блокирует
-  четвёртую с требованием сменить гипотезу. Лёгкий ретрай (одна повторная попытка
-  упавшей команды) разрешён.
-- **Преждевременная победа**: агент отрапортовал «готово» → verify-gate требует
-  сначала реальную проверку; если проверки не было — отчёт отклоняется с инструкцией.
-- **Гниение контекста**: процедуры вынесены из AGENTS.md в скиллы; на длинных задачах
-  long-task ведёт память в `REQUIREMENTS.md`/`PROGRESS.md`, которые переживают
-  компакцию и перезапуск сессии.
-- **Хрупкий зоопарк агентов**: один каркас + полка навыков; предсказуемые задачи
-  (деплой) — конвейером (`dockge-deploy`), открытые — агентом. Тест: если задачу можно
-  нарисовать блок-схемой — это workflow, а не агент.
-
-## Адаптация
-
-- Спецификации плагинов лежат в [`prompts/`](prompts/) — их можно отдать любому агенту,
-  чтобы повторить/расширить реализацию под свою версию OpenCode (API плагинов проверен
-  на `@opencode/plugin` 2.0.16).
-- Скиллы переносимы между проектами и машинами — это просто папки с текстом.
-- Свои навыки пишет не обязательно программист: `SKILL.md` — это изложенный стандарт
-  работы («как я делаю X»), плюс при желании пара скриптов рядом.
-
-## Благодарности
-
-- [«Почему инженеры перестали строить ИИ-агентов и что вместо?»](https://www.youtube.com/watch?v=KqvOb7xDeOc) — Mindrift Noir
-- Barry Zhang, Mahesh Murag (Anthropic), AI Engineer: «Build agents with the Claude Agent SDK» — «stop building agents, build skills»
-- Anthropic: Building effective agents; effective context engineering for AI agents
-- LangChain: эксперимент на Terminal-Bench 2.0
+[`prompts/`](prompts/) — исторические спецификации, не руководство по текущему поведению. Идея полки навыков — из доклада Anthropic «Stop Building Agents, Build Skills».

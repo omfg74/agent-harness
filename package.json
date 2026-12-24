@@ -1,0 +1,15 @@
+{
+  "name": "agent-harness",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22.19.0" },
+  "workspaces": ["plugins/loop-breaker", "plugins/verify-gate"],
+  "scripts": {
+    "check": "tsc -p plugins/loop-breaker && tsc -p plugins/verify-gate",
+    "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test --test-reporter=dot plugins/*/test/*.ts"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "typescript": "5.9.3"
+  }
+}
