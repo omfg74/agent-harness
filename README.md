@@ -1,6 +1,6 @@
 # agent-harness
 
-Два плагина для OpenCode, короткие навыки и конвейер деплоя в Dockge. Навыки не дублируют `AGENTS.md`: автоматически видны только отладка, проверка и обработка замечаний ревью. Остальные загружаются явно: `@long-task`, `@review-diff`, `@superpowers-complex-workflow`, `@deploy-server`.
+Два плагина для OpenCode, короткие навыки и конвейер деплоя в Dockge. Навыки не дублируют `AGENTS.md`: автоматически видны только отладка, проверка и обработка замечаний ревью. Остальные загружаются явно: `@long-task`, `@review-diff`, `@superpowers-complex-workflow`, `@deploy-server`, `@obsidian-agent-release`.
 
 ## Установка
 
